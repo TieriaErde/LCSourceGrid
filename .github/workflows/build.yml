@@ -26,6 +26,8 @@ jobs:
             -install_name @rpath/LCSourceGrid.dylib \
             -framework Foundation \
             -framework UIKit \
+            -framework CoreGraphics \
+            -framework QuartzCore \
             LCSourceGrid.m \
             -o LCSourceGrid.dylib
           file LCSourceGrid.dylib
