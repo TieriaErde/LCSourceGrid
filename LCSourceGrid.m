@@ -315,6 +315,7 @@ static void LCSGLog(NSString *fmt, ...) {
 - (void)reloadAllSourcesForceNetwork:(BOOL)forceNetwork onUpdate:(void (^)(void))onUpdate;
 - (void)addCustomSourceURL:(NSString *)urlString;
 - (void)removeCustomSourceURL:(NSString *)urlString;
+- (BOOL)isCustomSourceURL:(NSString *)urlString; // [PATCH] 是否为插件自己添加的自定义源
 - (void)installAppWithDownloadURL:(NSString *)downloadURL fromVC:(UIViewController *)vc;
 @end
 
@@ -527,6 +528,14 @@ static void LCSGLog(NSString *fmt, ...) {
     [ud synchronize];
 }
 
+// [PATCH] 判断某个源 URL 是否为插件自己添加的自定义源；LiveContainer 自带源不在 kLCSGCustomSourcesKey 里，返回 NO
+- (BOOL)isCustomSourceURL:(NSString *)urlString {
+    NSString *norm = LCSGNormalizeURL(urlString);
+    if (!norm) return NO;
+    NSArray *custom = [[NSUserDefaults standardUserDefaults] arrayForKey:kLCSGCustomSourcesKey];
+    return [custom containsObject:norm];
+}
+
 - (BOOL)parseJSONData:(NSData *)data intoRepo:(LCSGSourceRepo *)repo {
     if (data.length == 0) return NO;
     NSError *err = nil;
@@ -706,6 +715,7 @@ static void LCSGLog(NSString *fmt, ...) {
 // 1. Top Source Filter Pill Cell (Mode A)
 @interface LCSGPillCell : UICollectionViewCell
 @property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, copy) void (^onLongPress)(void); // [PATCH] 长按回调（胶囊删除用）
 - (void)configureWithTitle:(NSString *)title selected:(BOOL)selected;
 @end
 
@@ -726,6 +736,10 @@ static void LCSGLog(NSString *fmt, ...) {
             [_titleLabel.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:6],
             [_titleLabel.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-6]
         ]];
+
+        // [PATCH] 长按胶囊：触发删除流程（是否可删由回调方判断）
+        UILongPressGestureRecognizer *longPress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleLongPress:)];
+        [self.contentView addGestureRecognizer:longPress];
     }
     return self;
 }
@@ -740,6 +754,13 @@ static void LCSGLog(NSString *fmt, ...) {
         _titleLabel.textColor = [UIColor labelColor];
     }
 }
+
+// [PATCH] 长按手势：只在按下瞬间触发一次
+- (void)handleLongPress:(UILongPressGestureRecognizer *)gr {
+    if (gr.state == UIGestureRecognizerStateBegan && self.onLongPress) {
+        self.onLongPress();
+    }
+}
 @end
 
 // 2. Source Repo Card Cell (Mode B Level 1)
@@ -749,6 +770,7 @@ static void LCSGLog(NSString *fmt, ...) {
 @property (nonatomic, strong) UILabel *subtitleLabel;
 @property (nonatomic, strong) UILabel *countBadge;
 @property (nonatomic, copy) NSString *currentIconURL;
+@property (nonatomic, copy) void (^onLongPress)(void); // [PATCH] 长按回调（源卡片删除用）
 - (void)configureWithRepo:(LCSGSourceRepo *)repo;
 @end
 
@@ -812,6 +834,10 @@ static void LCSGLog(NSString *fmt, ...) {
             [_subtitleLabel.topAnchor constraintEqualToAnchor:_nameLabel.bottomAnchor constant:3],
             [_subtitleLabel.bottomAnchor constraintLessThanOrEqualToAnchor:self.contentView.bottomAnchor constant:-10]
         ]];
+
+        // [PATCH] 长按源卡片：触发删除流程（是否可删由回调方判断）
+        UILongPressGestureRecognizer *longPress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleLongPress:)];
+        [self.contentView addGestureRecognizer:longPress];
     }
     return self;
 }
@@ -842,6 +868,13 @@ static void LCSGLog(NSString *fmt, ...) {
                 weakSelf.iconView.image = image;
             }
         }];
+    }
+}
+
+// [PATCH] 长按手势：只在按下瞬间触发一次
+- (void)handleLongPress:(UILongPressGestureRecognizer *)gr {
+    if (gr.state == UIGestureRecognizerStateBegan && self.onLongPress) {
+        self.onLongPress();
     }
 }
 @end
@@ -1256,6 +1289,12 @@ static void LCSGLog(NSString *fmt, ...) {
 @property (nonatomic, strong) UIRefreshControl *refreshControl;
 
 @property (nonatomic, strong) NSArray<LCSGAppItem *> *displayedApps;
+
+// [PATCH] 删除自定义源
+- (void)presentDeleteSourceSheetForRepo:(LCSGSourceRepo *)repo fromView:(UIView *)sourceView;
+- (void)presentDeleteSourceConfirmationForURL:(NSString *)urlString displayName:(NSString *)displayName;
+- (void)deleteCustomSourceURL:(NSString *)urlString;
+- (void)presentDeleteCustomSourcePicker;
 @end
 
 @implementation LCSGOverlayViewController
@@ -1584,6 +1623,11 @@ static void LCSGLog(NSString *fmt, ...) {
         [self presentAddSourceAlert];
     }]];
 
+    // [PATCH] 删除自定义源入口（只删插件自己加的源）
+    [sheet addAction:[UIAlertAction actionWithTitle:@"删除自定义源…" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [self presentDeleteCustomSourcePicker];
+    }]];
+
     [sheet addAction:[UIAlertAction actionWithTitle:@"查看源发现诊断信息" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         NSString *diag = [[LCSGSourceManager shared].diagnosticNotes componentsJoinedByString:@"\n"];
         if (diag.length == 0) diag = @"未发现匹配的 UserDefaults 键或本地 JSON 文件。";
@@ -1622,6 +1666,91 @@ static void LCSGLog(NSString *fmt, ...) {
     [self presentViewController:alert animated:YES completion:nil];
 }
 
+#pragma mark - [PATCH] 删除自定义源
+
+// [PATCH] 长按源卡片 / 胶囊：仅自定义源弹出红色“删除此源”，点后进入二次确认
+- (void)presentDeleteSourceSheetForRepo:(LCSGSourceRepo *)repo fromView:(UIView *)sourceView {
+    if (!repo || !repo.url) return;
+    if (![[LCSGSourceManager shared] isCustomSourceURL:repo.url]) return; // 非自定义源不提供删除
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:repo.name ?: repo.url
+                                                                   message:repo.url
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    [sheet addAction:[UIAlertAction actionWithTitle:@"删除此源" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+        [weakSelf presentDeleteSourceConfirmationForURL:repo.url displayName:repo.name];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    UIView *anchor = sourceView ?: self.view;
+    sheet.popoverPresentationController.sourceView = anchor;
+    sheet.popoverPresentationController.sourceRect = anchor.bounds;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+// [PATCH] 删除二次确认弹窗：确认后才真正删除
+- (void)presentDeleteSourceConfirmationForURL:(NSString *)urlString displayName:(NSString *)displayName {
+    NSString *norm = LCSGNormalizeURL(urlString);
+    if (!norm) return;
+    if (![[LCSGSourceManager shared] isCustomSourceURL:norm]) return; // 只删自定义源
+    NSString *msg = [NSString stringWithFormat:@"确定要删除此源吗？\n%@\n%@", displayName ?: norm, norm];
+    UIAlertController *confirm = [UIAlertController alertControllerWithTitle:@"删除此源" message:msg preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [confirm addAction:[UIAlertAction actionWithTitle:@"删除" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+        [weakSelf deleteCustomSourceURL:norm];
+    }]];
+    [confirm addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:confirm animated:YES completion:nil];
+}
+
+// [PATCH] 执行删除：只删 kLCSGCustomSourcesKey 里的自定义源，然后刷新源列表
+- (void)deleteCustomSourceURL:(NSString *)urlString {
+    NSString *norm = LCSGNormalizeURL(urlString);
+    if (!norm) return;
+    if (![[LCSGSourceManager shared] isCustomSourceURL:norm]) return;
+    [[LCSGSourceManager shared] removeCustomSourceURL:norm];
+    LCSGLog(@"[PATCH] Removed custom source: %@", norm);
+    // 若正好看的是这个源，先回到列表 / 全部，避免指向已删的源
+    if (self.activeRepo && [self.activeRepo.url isEqualToString:norm]) self.activeRepo = nil;
+    if (self.navMode == LCSGNavModeFlat && self.selectedPillIndex > 0) self.selectedPillIndex = 0;
+    [self reloadSourcesForce:YES];
+}
+
+// [PATCH] 设置里的“删除自定义源…”：列出插件自己加的源，点一个再确认删除
+- (void)presentDeleteCustomSourcePicker {
+    NSArray *custom = [[NSUserDefaults standardUserDefaults] arrayForKey:kLCSGCustomSourcesKey];
+    NSMutableArray<NSString *> *urls = [NSMutableArray array];
+    for (id item in custom) {
+        NSString *norm = LCSGNormalizeURL(LCSGString(item));
+        if (norm && ![urls containsObject:norm]) [urls addObject:norm];
+    }
+    if (urls.count == 0) {
+        UIAlertController *none = [UIAlertController alertControllerWithTitle:@"删除自定义源" message:@"当前没有插件添加的自定义源。" preferredStyle:UIAlertControllerStyleAlert];
+        [none addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:none animated:YES completion:nil];
+        return;
+    }
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"删除自定义源" message:@"只会删除插件自己添加的源，LiveContainer 自带的源不会动。" preferredStyle:UIAlertControllerStyleActionSheet];
+    for (NSString *url in urls) {
+        NSString *display = url;
+        for (LCSGSourceRepo *r in [LCSGSourceManager shared].repos) {
+            if ([r.url isEqualToString:url]) {
+                display = [NSString stringWithFormat:@"%@\n%@", r.name ?: url, url];
+                break;
+            }
+        }
+        [sheet addAction:[UIAlertAction actionWithTitle:display style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            LCSGSourceRepo *repo = nil;
+            for (LCSGSourceRepo *r in [LCSGSourceManager shared].repos) {
+                if ([r.url isEqualToString:url]) { repo = r; break; }
+            }
+            [self presentDeleteSourceConfirmationForURL:url displayName:repo.name];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = _settingsButton;
+    sheet.popoverPresentationController.sourceRect = _settingsButton.bounds;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
 #pragma mark - UISearchBarDelegate
 
 - (void)searchBar:(UISearchBar *)searchBar textDidChange:(NSString *)searchText {
@@ -1652,10 +1781,19 @@ static void LCSGLog(NSString *fmt, ...) {
             NSUInteger total = 0;
             for (LCSGSourceRepo *r in [LCSGSourceManager shared].repos) total += r.apps.count;
             [cell configureWithTitle:[NSString stringWithFormat:@"全部 (%lu)", (unsigned long)total] selected:(self.selectedPillIndex == 0)];
+            cell.onLongPress = nil; // [PATCH] “全部”胶囊不可删除
         } else {
             LCSGSourceRepo *repo = [LCSGSourceManager shared].repos[(NSUInteger)(indexPath.item - 1)];
             NSString *t = [NSString stringWithFormat:@"%@ (%lu)", repo.name, (unsigned long)repo.apps.count];
             [cell configureWithTitle:t selected:(self.selectedPillIndex == indexPath.item)];
+            // [PATCH] 长按胶囊删除自定义源（非自定义源不弹窗）
+            __weak typeof(self) weakSelf = self;
+            __weak LCSGPillCell *weakCell = cell;
+            cell.onLongPress = ^{
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf) return;
+                [strongSelf presentDeleteSourceSheetForRepo:repo fromView:weakCell];
+            };
         }
         return cell;
     }
@@ -1664,6 +1802,14 @@ static void LCSGLog(NSString *fmt, ...) {
         LCSGSourceCardCell *cell = [collectionView dequeueReusableCellWithReuseIdentifier:@"SourceCardCell" forIndexPath:indexPath];
         LCSGSourceRepo *repo = [LCSGSourceManager shared].repos[(NSUInteger)indexPath.item];
         [cell configureWithRepo:repo];
+        // [PATCH] 长按源卡片删除自定义源（非自定义源不弹窗）
+        __weak typeof(self) weakSelf = self;
+        __weak LCSGSourceCardCell *weakCell = cell;
+        cell.onLongPress = ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            [strongSelf presentDeleteSourceSheetForRepo:repo fromView:weakCell];
+        };
         return cell;
     }
 
