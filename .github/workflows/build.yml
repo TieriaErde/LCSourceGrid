@@ -5,6 +5,9 @@ on:
   push:
     branches: [ main, master ]
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: macos-latest
@@ -16,20 +19,8 @@ jobs:
         run: |
           SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
           xcrun --sdk iphoneos clang \
-            -arch arm64 \
-            -isysroot "$SDK_PATH" \
-            -miphoneos-version-min=15.0 \
-            -fobjc-arc \
-            -O2 \
-            -Wall \
-            -dynamiclib \
-            -install_name @rpath/LCSourceGrid.dylib \
-            -framework Foundation \
-            -framework UIKit \
-            -framework CoreGraphics \
-            -framework QuartzCore \
-            LCSourceGrid.m \
-            -o LCSourceGrid.dylib
+            -arch arm64 -isysroot "$SDK_PATH" -miphoneos-version-min=15.0 -fobjc-arc -O2 -Wall -dynamiclib -install_name @rpath/LCSourceGrid.dylib \
+            -framework Foundation -framework UIKit -framework CoreGraphics -framework QuartzCore LCSourceGrid.m -o LCSourceGrid.dylib
           file LCSourceGrid.dylib
           ls -lh LCSourceGrid.dylib
 
@@ -38,3 +29,10 @@ jobs:
         with:
           name: LCSourceGrid-dylib
           path: LCSourceGrid.dylib
+
+      - name: Publish dylib as release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: LCSourceGrid build ${{ github.run_number }}
+          files: LCSourceGrid.dylib
