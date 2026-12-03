@@ -1,0 +1,38 @@
+name: Build LCSourceGrid.dylib
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile arm64 iOS dylib
+        run: |
+          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -isysroot "$SDK_PATH" \
+            -miphoneos-version-min=15.0 \
+            -fobjc-arc \
+            -O2 \
+            -Wall \
+            -dynamiclib \
+            -install_name @rpath/LCSourceGrid.dylib \
+            -framework Foundation \
+            -framework UIKit \
+            LCSourceGrid.m \
+            -o LCSourceGrid.dylib
+          file LCSourceGrid.dylib
+          ls -lh LCSourceGrid.dylib
+
+      - name: Upload LCSourceGrid.dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LCSourceGrid-dylib
+          path: LCSourceGrid.dylib
