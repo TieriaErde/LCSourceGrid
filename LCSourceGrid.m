@@ -10,6 +10,7 @@
 //  - Search, Sort (Default / Latest / A-Z), App Detail + Version Picker Sheet
 //  - Native LiveContainer installation via livecontainer://install?url=...
 //  - Floating toggle button on Sources tab (coexists cleanly with LCGridLayout on Apps tab)
+//  - [PATCH] Free source reordering: long-press drag source cards/pills, order persisted in NSUserDefaults
 //
 
 #import <Foundation/Foundation.h>
@@ -23,6 +24,7 @@ static NSString *const kLCSGNavModeKey       = @"LCSourceGrid.navMode";      // 
 static NSString *const kLCSGLayoutModeKey    = @"LCSourceGrid.layoutMode";   // 0 = 3-col Grid, 1 = 4-col Grid, 2 = Card List
 static NSString *const kLCSGSortModeKey      = @"LCSourceGrid.sortMode";     // 0 = Default, 1 = Date Desc, 2 = Name A-Z
 static NSString *const kLCSGCustomSourcesKey = @"LCSourceGrid.customSources";
+static NSString *const kLCSGSourceOrderKey   = @"LCSourceGrid.sourceOrder"; // [PATCH] 源自由排序：按顺序存源 URL 数组
 static NSString *const kLCSGLogFileName      = @"LCSourceGrid.log";
 
 typedef NS_ENUM(NSInteger, LCSGNavMode) {
@@ -316,6 +318,9 @@ static void LCSGLog(NSString *fmt, ...) {
 - (void)addCustomSourceURL:(NSString *)urlString;
 - (void)removeCustomSourceURL:(NSString *)urlString;
 - (BOOL)isCustomSourceURL:(NSString *)urlString; // [PATCH] 是否为插件自己添加的自定义源
+- (NSArray<NSString *> *)applySavedSourceOrderToURLs:(NSArray<NSString *> *)urls; // [PATCH] 按保存的顺序排列源 URL，新源追加末尾
+- (void)saveCurrentSourceOrder; // [PATCH] 把当前 repos 顺序持久化
+- (void)moveRepoFromIndex:(NSUInteger)fromIndex toIndex:(NSUInteger)toIndex; // [PATCH] 拖动排序时同步数据并保存
 - (void)installAppWithDownloadURL:(NSString *)downloadURL fromVC:(UIViewController *)vc;
 @end
 
@@ -505,7 +510,7 @@ static void LCSGLog(NSString *fmt, ...) {
     }
 
     LCSGLog(@"Discovered %lu source URLs", (unsigned long)urls.count);
-    return [urls array];
+    return [self applySavedSourceOrderToURLs:[urls array]]; // [PATCH] 按用户拖动保存的顺序返回
 }
 
 - (void)addCustomSourceURL:(NSString *)urlString {
@@ -525,6 +530,12 @@ static void LCSGLog(NSString *fmt, ...) {
     NSMutableArray *list = [NSMutableArray arrayWithArray:[ud arrayForKey:kLCSGCustomSourcesKey] ?: @[]];
     [list removeObject:urlString];
     [ud setObject:list forKey:kLCSGCustomSourcesKey];
+    // [PATCH] 删源时同步清理排序记录，避免残留 URL 占位
+    NSMutableArray *order = [NSMutableArray arrayWithArray:[ud arrayForKey:kLCSGSourceOrderKey] ?: @[]];
+    [order removeObject:urlString];
+    NSString *norm = LCSGNormalizeURL(urlString);
+    if (norm) [order removeObject:norm];
+    [ud setObject:order forKey:kLCSGSourceOrderKey];
     [ud synchronize];
 }
 
@@ -534,6 +545,44 @@ static void LCSGLog(NSString *fmt, ...) {
     if (!norm) return NO;
     NSArray *custom = [[NSUserDefaults standardUserDefaults] arrayForKey:kLCSGCustomSourcesKey];
     return [custom containsObject:norm];
+}
+
+// [PATCH] 源自由排序：已保存顺序优先，未记录的新源按发现顺序追加末尾；已失效的记录自动忽略
+- (NSArray<NSString *> *)applySavedSourceOrderToURLs:(NSArray<NSString *> *)urls {
+    NSArray *saved = [[NSUserDefaults standardUserDefaults] arrayForKey:kLCSGSourceOrderKey];
+    if (![saved isKindOfClass:[NSArray class]] || saved.count == 0) return urls;
+    NSMutableArray<NSString *> *ordered = [NSMutableArray arrayWithCapacity:urls.count];
+    for (id item in saved) {
+        NSString *u = LCSGNormalizeURL(LCSGString(item));
+        if (u && [urls containsObject:u] && ![ordered containsObject:u]) {
+            [ordered addObject:u];
+        }
+    }
+    for (NSString *u in urls) {
+        if (![ordered containsObject:u]) [ordered addObject:u];
+    }
+    return [ordered copy];
+}
+
+// [PATCH] 源自由排序：持久化当前 repos 的 URL 顺序，重启后 discover 时按此排列
+- (void)saveCurrentSourceOrder {
+    NSMutableArray<NSString *> *order = [NSMutableArray arrayWithCapacity:self.repos.count];
+    for (LCSGSourceRepo *repo in self.repos) {
+        if (repo.url.length > 0 && ![order containsObject:repo.url]) [order addObject:repo.url];
+    }
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud setObject:order forKey:kLCSGSourceOrderKey];
+    [ud synchronize];
+    LCSGLog(@"[PATCH] Saved source order (%lu): %@", (unsigned long)order.count, [order componentsJoinedByString:@", "]);
+}
+
+// [PATCH] 源自由排序：拖动过程中同步 repos 数组并立即保存
+- (void)moveRepoFromIndex:(NSUInteger)fromIndex toIndex:(NSUInteger)toIndex {
+    if (fromIndex >= self.repos.count || toIndex >= self.repos.count || fromIndex == toIndex) return;
+    LCSGSourceRepo *repo = self.repos[fromIndex];
+    [self.repos removeObjectAtIndex:fromIndex];
+    [self.repos insertObject:repo atIndex:toIndex];
+    [self saveCurrentSourceOrder];
 }
 
 - (BOOL)parseJSONData:(NSData *)data intoRepo:(LCSGSourceRepo *)repo {
@@ -1289,12 +1338,20 @@ static void LCSGLog(NSString *fmt, ...) {
 @property (nonatomic, strong) UIRefreshControl *refreshControl;
 
 @property (nonatomic, strong) NSArray<LCSGAppItem *> *displayedApps;
+// [PATCH] 源自由排序拖动状态
+@property (nonatomic, assign) BOOL isDraggingSource;
+@property (nonatomic, assign) BOOL sourceDragMoved;
+@property (nonatomic, assign) CGPoint sourceDragStartPoint;
+@property (nonatomic, strong, nullable) LCSGSourceRepo *sourceDragRepo;
+@property (nonatomic, weak, nullable) UICollectionView *sourceDragCollectionView;
 
 // [PATCH] 删除自定义源
 - (void)presentDeleteSourceSheetForRepo:(LCSGSourceRepo *)repo fromView:(UIView *)sourceView;
 - (void)presentDeleteSourceConfirmationForURL:(NSString *)urlString displayName:(NSString *)displayName;
 - (void)deleteCustomSourceURL:(NSString *)urlString;
 - (void)presentDeleteCustomSourcePicker;
+// [PATCH] 源自由排序：统一长按手势（拖动排序 / 原地长按删除）
+- (void)handleSourceLongPress:(UILongPressGestureRecognizer *)gr;
 @end
 
 @implementation LCSGOverlayViewController
@@ -1402,6 +1459,14 @@ static void LCSGLog(NSString *fmt, ...) {
     [_mainCollectionView registerClass:[LCSGAppGridCell class] forCellWithReuseIdentifier:@"AppGridCell"];
     [_mainCollectionView registerClass:[LCSGAppCardCell class] forCellWithReuseIdentifier:@"AppCardCell"];
     _mainCollectionView.translatesAutoresizingMaskIntoConstraints = NO;
+
+    // [PATCH] 源自由排序：长按拖动源卡片（方案 B）/ 源胶囊（方案 A）；原地长按不移动则仍走删除流程
+    UILongPressGestureRecognizer *mainReorderPress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleSourceLongPress:)];
+    mainReorderPress.minimumPressDuration = 0.35;
+    [_mainCollectionView addGestureRecognizer:mainReorderPress];
+    UILongPressGestureRecognizer *pillReorderPress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleSourceLongPress:)];
+    pillReorderPress.minimumPressDuration = 0.35;
+    [_pillCollectionView addGestureRecognizer:pillReorderPress];
 
     _refreshControl = [[UIRefreshControl alloc] init];
     [_refreshControl addTarget:self action:@selector(tapRefresh) forControlEvents:UIControlEventValueChanged];
@@ -1559,8 +1624,11 @@ static void LCSGLog(NSString *fmt, ...) {
         _emptyLabel.hidden = YES;
     }
 
-    [_pillCollectionView reloadData];
-    [_mainCollectionView reloadData];
+    // [PATCH] 拖动排序中不 reload，避免源数据陆续加载回来时打断拖动；松手后会统一刷新
+    if (!self.isDraggingSource) {
+        [_pillCollectionView reloadData];
+        [_mainCollectionView reloadData];
+    }
 }
 
 - (void)reloadSourcesForce:(BOOL)force {
@@ -1621,6 +1689,15 @@ static void LCSGLog(NSString *fmt, ...) {
 
     [sheet addAction:[UIAlertAction actionWithTitle:@"手动添加 / 导入源链接" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         [self presentAddSourceAlert];
+    }]];
+
+    // [PATCH] 源自由排序说明入口
+    [sheet addAction:[UIAlertAction actionWithTitle:@"自由排序源（长按拖动）" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        UIAlertController *tip = [UIAlertController alertControllerWithTitle:@"自由排序源"
+                                                                     message:@"长按源卡片（或顶部源胶囊）不要松手，拖到想要的位置再松开，顺序会自动保存，重启不丢。\n\n原地长按不移动、直接松手，仍是原来的删除自定义源流程。"
+                                                              preferredStyle:UIAlertControllerStyleAlert];
+        [tip addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:tip animated:YES completion:nil];
     }]];
 
     // [PATCH] 删除自定义源入口（只删插件自己加的源）
@@ -1786,14 +1863,8 @@ static void LCSGLog(NSString *fmt, ...) {
             LCSGSourceRepo *repo = [LCSGSourceManager shared].repos[(NSUInteger)(indexPath.item - 1)];
             NSString *t = [NSString stringWithFormat:@"%@ (%lu)", repo.name, (unsigned long)repo.apps.count];
             [cell configureWithTitle:t selected:(self.selectedPillIndex == indexPath.item)];
-            // [PATCH] 长按胶囊删除自定义源（非自定义源不弹窗）
-            __weak typeof(self) weakSelf = self;
-            __weak LCSGPillCell *weakCell = cell;
-            cell.onLongPress = ^{
-                __strong typeof(weakSelf) strongSelf = weakSelf;
-                if (!strongSelf) return;
-                [strongSelf presentDeleteSourceSheetForRepo:repo fromView:weakCell];
-            };
+            // [PATCH] 长按统一由 VC 手势处理：拖动=排序，原地长按松手=删除（见 handleSourceLongPress:）
+            cell.onLongPress = nil;
         }
         return cell;
     }
@@ -1802,14 +1873,8 @@ static void LCSGLog(NSString *fmt, ...) {
         LCSGSourceCardCell *cell = [collectionView dequeueReusableCellWithReuseIdentifier:@"SourceCardCell" forIndexPath:indexPath];
         LCSGSourceRepo *repo = [LCSGSourceManager shared].repos[(NSUInteger)indexPath.item];
         [cell configureWithRepo:repo];
-        // [PATCH] 长按源卡片删除自定义源（非自定义源不弹窗）
-        __weak typeof(self) weakSelf = self;
-        __weak LCSGSourceCardCell *weakCell = cell;
-        cell.onLongPress = ^{
-            __strong typeof(weakSelf) strongSelf = weakSelf;
-            if (!strongSelf) return;
-            [strongSelf presentDeleteSourceSheetForRepo:repo fromView:weakCell];
-        };
+        // [PATCH] 长按统一由 VC 手势处理：拖动=排序，原地长按松手=删除（见 handleSourceLongPress:）
+        cell.onLongPress = nil;
         return cell;
     }
 
@@ -1858,6 +1923,109 @@ static void LCSGLog(NSString *fmt, ...) {
     CGFloat itemW = floor((width - spacing) / cols);
     CGFloat itemH = itemW * 0.78 + 42.0;
     return CGSizeMake(itemW, itemH);
+}
+
+// [PATCH] 源自由排序：只有源卡片列表和源胶囊（“全部”除外）可拖动
+- (BOOL)collectionView:(UICollectionView *)collectionView canMoveItemAtIndexPath:(NSIndexPath *)indexPath {
+    if (collectionView == _pillCollectionView) return indexPath.item > 0;
+    return [self isShowingSourceList];
+}
+
+// [PATCH] 源自由排序：胶囊拖动时不允许落到“全部”位置
+- (NSIndexPath *)collectionView:(UICollectionView *)collectionView targetIndexPathForMoveFromItemAtIndexPath:(NSIndexPath *)originalIndexPath toProposedIndexPath:(NSIndexPath *)proposedIndexPath {
+    if (collectionView == _pillCollectionView && proposedIndexPath.item == 0) {
+        return [NSIndexPath indexPathForItem:1 inSection:0];
+    }
+    return proposedIndexPath;
+}
+
+// [PATCH] 源自由排序：拖动换位时同步 repos 数据、选中胶囊下标并持久化
+- (void)collectionView:(UICollectionView *)collectionView moveItemAtIndexPath:(NSIndexPath *)sourceIndexPath toIndexPath:(NSIndexPath *)destinationIndexPath {
+    NSInteger from = sourceIndexPath.item;
+    NSInteger to = destinationIndexPath.item;
+    if (collectionView == _pillCollectionView) { from -= 1; to -= 1; }
+    if (from < 0 || to < 0) return;
+    [[LCSGSourceManager shared] moveRepoFromIndex:(NSUInteger)from toIndex:(NSUInteger)to];
+    // 方案 A 选中胶囊跟随被拖的源 / 被挤开的源
+    if (self.selectedPillIndex > 0) {
+        NSInteger sel = self.selectedPillIndex - 1;
+        if (sel == from) sel = to;
+        else if (from < sel && sel <= to) sel -= 1;
+        else if (to <= sel && sel < from) sel += 1;
+        self.selectedPillIndex = sel + 1;
+    }
+}
+
+// [PATCH] 源自由排序统一长按手势：
+//   按住并移动 -> interactive movement 拖动排序；
+//   原地长按后直接松手（没移动）-> 保留原删除流程（仅自定义源弹窗）。
+- (void)handleSourceLongPress:(UILongPressGestureRecognizer *)gr {
+    UICollectionView *cv = (UICollectionView *)gr.view;
+    if (![cv isKindOfClass:[UICollectionView class]]) return;
+    BOOL isPill = (cv == _pillCollectionView);
+    if (!isPill && ![self isShowingSourceList]) return;
+
+    CGPoint point = [gr locationInView:cv];
+    switch (gr.state) {
+        case UIGestureRecognizerStateBegan: {
+            NSIndexPath *ip = [cv indexPathForItemAtPoint:point];
+            if (!ip) return;
+            NSInteger repoIndex = isPill ? ip.item - 1 : ip.item;
+            NSArray<LCSGSourceRepo *> *repos = [LCSGSourceManager shared].repos;
+            if (repoIndex < 0 || (NSUInteger)repoIndex >= repos.count) return;
+            self.sourceDragRepo = repos[(NSUInteger)repoIndex];
+            self.sourceDragCollectionView = cv;
+            self.sourceDragStartPoint = point;
+            self.sourceDragMoved = NO;
+            self.isDraggingSource = YES;
+            [cv beginInteractiveMovementForItemAtIndexPath:ip];
+            break;
+        }
+        case UIGestureRecognizerStateChanged: {
+            if (!self.isDraggingSource || self.sourceDragCollectionView != cv) return;
+            if (hypot(point.x - self.sourceDragStartPoint.x, point.y - self.sourceDragStartPoint.y) > 12.0) {
+                self.sourceDragMoved = YES;
+            }
+            [cv updateInteractiveMovementTargetPosition:point];
+            break;
+        }
+        case UIGestureRecognizerStateEnded: {
+            if (!self.isDraggingSource || self.sourceDragCollectionView != cv) return;
+            BOOL moved = self.sourceDragMoved;
+            LCSGSourceRepo *repo = self.sourceDragRepo;
+            [cv endInteractiveMovement];
+            self.isDraggingSource = NO;
+            self.sourceDragRepo = nil;
+            self.sourceDragCollectionView = nil;
+            if (moved) {
+                [[LCSGSourceManager shared] saveCurrentSourceOrder]; // [PATCH] 松手再存一次，确保最终顺序落盘
+                [self rebuildDisplayedApps]; // 同步另一模式（胶囊/卡片）的顺序
+            } else if (repo) {
+                // [PATCH] 原地长按：保留删除自定义源流程
+                UIView *anchor = nil;
+                NSUInteger idx = [[LCSGSourceManager shared].repos indexOfObject:repo];
+                if (idx != NSNotFound) {
+                    NSInteger item = isPill ? (NSInteger)idx + 1 : (NSInteger)idx;
+                    anchor = [cv cellForItemAtIndexPath:[NSIndexPath indexPathForItem:item inSection:0]];
+                }
+                [self presentDeleteSourceSheetForRepo:repo fromView:anchor ?: cv];
+            }
+            break;
+        }
+        case UIGestureRecognizerStateCancelled:
+        case UIGestureRecognizerStateFailed: {
+            if (!self.isDraggingSource || self.sourceDragCollectionView != cv) return;
+            [cv cancelInteractiveMovement];
+            self.isDraggingSource = NO;
+            self.sourceDragRepo = nil;
+            self.sourceDragCollectionView = nil;
+            [[LCSGSourceManager shared] saveCurrentSourceOrder];
+            [self rebuildDisplayedApps];
+            break;
+        }
+        default:
+            break;
+    }
 }
 
 - (void)collectionView:(UICollectionView *)collectionView didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
