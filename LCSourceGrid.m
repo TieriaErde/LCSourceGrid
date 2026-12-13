@@ -12,6 +12,8 @@
 //  - Floating toggle button on Sources tab (coexists cleanly with LCGridLayout on Apps tab)
 //  - [PATCH] Free source reordering: long-press drag source cards/pills, order persisted in NSUserDefaults
 //  - [PATCH] No native-UI flash on tab switch: overlay pre-mounted on Sources VC + synchronous tab-selection hook
+//  - [PATCH] Glass card style: App grid cells on tinted rounded glass cards (icon dominant color, cached), toggleable in settings
+//  - [PATCH] Custom background: photo library / file import image or preset gradients, persisted, with restore-default
 //
 
 #import <Foundation/Foundation.h>
@@ -26,6 +28,15 @@ static NSString *const kLCSGLayoutModeKey    = @"LCSourceGrid.layoutMode";   // 
 static NSString *const kLCSGSortModeKey      = @"LCSourceGrid.sortMode";     // 0 = Default, 1 = Date Desc, 2 = Name A-Z
 static NSString *const kLCSGCustomSourcesKey = @"LCSourceGrid.customSources";
 static NSString *const kLCSGSourceOrderKey   = @"LCSourceGrid.sourceOrder"; // [PATCH] 源自由排序：按顺序存源 URL 数组
+static NSString *const kLCSGGlassStyleKey    = @"LCSourceGrid.glassStyle";  // [PATCH] 玻璃卡片风格开关（默认开）
+static NSString *const kLCSGBackgroundModeKey   = @"LCSourceGrid.backgroundMode";   // [PATCH] 背景模式 0=默认 1=图片 2=预置渐变
+static NSString *const kLCSGBackgroundPresetKey = @"LCSourceGrid.backgroundPreset"; // [PATCH] 预置渐变下标
+
+// [PATCH] 玻璃卡片风格是否开启：未设置过默认开
+static BOOL LCSGGlassStyleEnabled(void) {
+    id v = [[NSUserDefaults standardUserDefaults] objectForKey:kLCSGGlassStyleKey];
+    return v ? [v boolValue] : YES;
+}
 static NSString *const kLCSGLogFileName      = @"LCSourceGrid.log";
 
 typedef NS_ENUM(NSInteger, LCSGNavMode) {
@@ -81,6 +92,105 @@ static UIColor *LCSGColorFromHex(NSString *hexString) {
         }
     }
     return nil;
+}
+
+// [PATCH] 玻璃卡片取色：把图标缩到 16x16 后统计平均色，偏向饱和像素（跳过近白/近黑/低饱和），
+// 后台队列计算 + NSCache 按图标 URL 缓存，滚动时不重复算、不卡主线程。取不到返回 nil（调用方用中性灰）。
+static NSCache<NSString *, UIColor *> *LCSGColorCache(void) {
+    static NSCache *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cache = [[NSCache alloc] init]; cache.countLimit = 500; });
+    return cache;
+}
+
+static void LCSGDominantColorForImage(UIImage *image, NSString *cacheKey, void (^completion)(UIColor * _Nullable)) {
+    if (!image) { if (completion) completion(nil); return; }
+    if (cacheKey.length > 0) {
+        UIColor *hit = [LCSGColorCache() objectForKey:cacheKey];
+        if (hit) { if (completion) completion(hit); return; }
+    }
+    static dispatch_queue_t colorQueue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ colorQueue = dispatch_queue_create("com.lcsourcegrid.dominantcolor", DISPATCH_QUEUE_CONCURRENT); });
+    dispatch_async(colorQueue, ^{
+        UIColor *result = nil;
+        CGImageRef cg = image.CGImage;
+        if (cg) {
+            const size_t W = 16, H = 16;
+            uint8_t pixels[W * H * 4];
+            CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+            CGContextRef ctx = CGBitmapContextCreate(pixels, W, H, 8, W * 4, cs,
+                                                     (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+            if (ctx) {
+                CGContextSetInterpolationQuality(ctx, kCGInterpolationLow);
+                CGContextDrawImage(ctx, CGRectMake(0, 0, W, H), cg);
+                double rSum = 0, gSum = 0, bSum = 0, wSum = 0;
+                double rAll = 0, gAll = 0, bAll = 0; NSUInteger nAll = 0;
+                for (size_t i = 0; i < W * H; i++) {
+                    double a = pixels[i * 4 + 3] / 255.0;
+                    if (a < 0.5) continue;
+                    double r = pixels[i * 4] / 255.0 / a;
+                    double g = pixels[i * 4 + 1] / 255.0 / a;
+                    double b = pixels[i * 4 + 2] / 255.0 / a;
+                    rAll += r; gAll += g; bAll += b; nAll++;
+                    double mx = MAX(r, MAX(g, b)), mn = MIN(r, MIN(g, b));
+                    double sat = (mx > 0.01) ? (mx - mn) / mx : 0;
+                    if (sat < 0.25 || mx > 0.96 || mx < 0.08) continue; // 跳过近白/近黑/灰
+                    double w = sat * sat;
+                    rSum += r * w; gSum += g * w; bSum += b * w; wSum += w;
+                }
+                if (wSum > 0.01) {
+                    result = [UIColor colorWithRed:rSum / wSum green:gSum / wSum blue:bSum / wSum alpha:1.0];
+                } else if (nAll > 0) {
+                    result = [UIColor colorWithRed:rAll / nAll green:gAll / nAll blue:bAll / nAll alpha:1.0];
+                }
+                CGContextRelease(ctx);
+            }
+            CGColorSpaceRelease(cs);
+        }
+        if (result && cacheKey.length > 0) [LCSGColorCache() setObject:result forKey:cacheKey];
+        if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(result); });
+    });
+}
+
+// [PATCH] 玻璃卡片底色：主色低透明度染色；深色模式稍浓、浅色模式更淡，保证文字可读
+static UIColor *LCSGGlassBackgroundColor(UIColor *base, UITraitCollection *traits) {
+    BOOL dark = (traits.userInterfaceStyle == UIUserInterfaceStyleDark);
+    if (!base) {
+        return dark ? [UIColor colorWithWhite:1.0 alpha:0.10]
+                    : [UIColor colorWithWhite:0.0 alpha:0.06];
+    }
+    return [base colorWithAlphaComponent:(dark ? 0.32 : 0.18)];
+}
+
+// [PATCH] 玻璃卡片描边：白色低透明度细边
+static CGColorRef LCSGGlassBorderColor(UITraitCollection *traits) {
+    BOOL dark = (traits.userInterfaceStyle == UIUserInterfaceStyleDark);
+    return [UIColor colorWithWhite:(dark ? 1.0 : 0.0) alpha:(dark ? 0.16 : 0.10)].CGColor;
+}
+
+// [PATCH] 改背景：背景图存宿主 App 的 Documents，重启保留
+static NSString *LCSGBackgroundImagePath(void) {
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    return [docs stringByAppendingPathComponent:@"LCSourceGridBackground.jpg"];
+}
+
+// [PATCH] 改背景：预置渐变（名称 + 上下颜色）
+static NSArray<NSDictionary *> *LCSGBackgroundPresets(void) {
+    return @[
+        @{@"name": @"深空蓝紫", @"top": @0x1B2A6B, @"bottom": @0x0B0F2A},
+        @{@"name": @"墨绿",     @"top": @0x0F3D2E, @"bottom": @0x061A12},
+        @{@"name": @"酒红",     @"top": @0x4A1020, @"bottom": @0x1A050C},
+        @{@"name": @"石墨灰",   @"top": @0x2C2C30, @"bottom": @0x0E0E10},
+        @{@"name": @"暖橙暮色", @"top": @0x5A2A12, @"bottom": @0x1C0D05},
+    ];
+}
+
+static UIColor *LCSGColorFromRGBNumber(NSNumber *n) {
+    unsigned int rgb = [n unsignedIntValue];
+    return [UIColor colorWithRed:((rgb >> 16) & 0xFF) / 255.0
+                           green:((rgb >> 8) & 0xFF) / 255.0
+                            blue:(rgb & 0xFF) / 255.0 alpha:1.0];
 }
 
 static NSString *LCSGFormatByteSize(long long bytes) {
@@ -910,14 +1020,40 @@ static void LCSGLog(NSString *fmt, ...) {
     _iconView.image = [UIImage systemImageNamed:@"books.vertical.fill"];
     _iconView.tintColor = [UIColor systemBlueColor];
 
+    // [PATCH] 玻璃卡片风格：源卡片同步染色 + 细描边（关掉时恢复原样）
+    [self applyGlassStyleWithBaseColor:LCSGColorFromHex(repo.tintColorHex)];
+
     if (repo.iconURL.length > 0) {
         NSString *targetURL = repo.iconURL;
         __weak typeof(self) weakSelf = self;
         [[LCSGImageLoader shared] loadImageURL:targetURL completion:^(UIImage *image, NSString *u) {
             if (image && [weakSelf.currentIconURL isEqualToString:u]) {
                 weakSelf.iconView.image = image;
+                // [PATCH] 图标加载完后按主色给玻璃卡片染色（有 tintColor 时以 tint 为准）
+                if (!LCSGColorFromHex(repo.tintColorHex)) {
+                    LCSGDominantColorForImage(image, u, ^(UIColor *color) {
+                        if ([weakSelf.currentIconURL isEqualToString:u]) {
+                            [weakSelf applyGlassStyleWithBaseColor:color];
+                        }
+                    });
+                }
             }
         }];
+    }
+}
+
+// [PATCH] 玻璃卡片风格（源卡片）：圆角 + 主色染色底 + 细描边；关掉恢复 secondarySystemBackground
+- (void)applyGlassStyleWithBaseColor:(UIColor *)base {
+    if (LCSGGlassStyleEnabled()) {
+        self.contentView.backgroundColor = LCSGGlassBackgroundColor(base, self.traitCollection);
+        self.contentView.layer.cornerRadius = 20;
+        self.contentView.layer.borderWidth = 0.5;
+        self.contentView.layer.borderColor = LCSGGlassBorderColor(self.traitCollection);
+    } else {
+        self.contentView.backgroundColor = [UIColor secondarySystemBackgroundColor];
+        self.contentView.layer.cornerRadius = 16;
+        self.contentView.layer.borderWidth = 0;
+        self.contentView.layer.borderColor = nil;
     }
 }
 
@@ -935,6 +1071,9 @@ static void LCSGLog(NSString *fmt, ...) {
 @property (nonatomic, strong) UILabel *nameLabel;
 @property (nonatomic, strong) UILabel *versionLabel;
 @property (nonatomic, copy) NSString *currentIconURL;
+@property (nonatomic, strong) NSLayoutConstraint *iconTopConstraint;   // [PATCH] 玻璃风格时图标下移留白
+@property (nonatomic, strong) NSLayoutConstraint *iconWidthNormal;     // [PATCH] 普通风格图标宽度
+@property (nonatomic, strong) NSLayoutConstraint *iconWidthGlass;      // [PATCH] 玻璃风格图标宽度（卡片内更小）
 - (void)configureWithApp:(LCSGAppItem *)app;
 @end
 
@@ -969,19 +1108,24 @@ static void LCSGLog(NSString *fmt, ...) {
         [self.contentView addSubview:_nameLabel];
         [self.contentView addSubview:_versionLabel];
 
+        // [PATCH] 玻璃卡片风格：图标顶部留白与宽度两套约束，configure 时按开关切换
+        _iconTopConstraint = [_iconView.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:4];
+        _iconWidthNormal = [_iconView.widthAnchor constraintEqualToAnchor:self.contentView.widthAnchor multiplier:0.78];
+        _iconWidthGlass = [_iconView.widthAnchor constraintEqualToAnchor:self.contentView.widthAnchor multiplier:0.60];
+
         [NSLayoutConstraint activateConstraints:@[
-            [_iconView.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:4],
+            _iconTopConstraint,
             [_iconView.centerXAnchor constraintEqualToAnchor:self.contentView.centerXAnchor],
-            [_iconView.widthAnchor constraintEqualToAnchor:self.contentView.widthAnchor multiplier:0.78],
+            _iconWidthNormal,
             [_iconView.heightAnchor constraintEqualToAnchor:_iconView.widthAnchor],
 
             [_nameLabel.topAnchor constraintEqualToAnchor:_iconView.bottomAnchor constant:5],
-            [_nameLabel.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:2],
-            [_nameLabel.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-2],
+            [_nameLabel.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:4],
+            [_nameLabel.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-4],
 
             [_versionLabel.topAnchor constraintEqualToAnchor:_nameLabel.bottomAnchor constant:1],
-            [_versionLabel.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:2],
-            [_versionLabel.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-2]
+            [_versionLabel.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:4],
+            [_versionLabel.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-4]
         ]];
     }
     return self;
@@ -995,14 +1139,50 @@ static void LCSGLog(NSString *fmt, ...) {
     _iconView.image = [UIImage systemImageNamed:@"app.fill"];
     _iconView.tintColor = LCSGColorFromHex(app.tintColorHex) ?: [UIColor systemGray3Color];
 
+    // [PATCH] 玻璃卡片风格：先用 tintColor（没有则中性灰）铺卡片底，图标到了再按主色染色
+    [self applyGlassStyleWithBaseColor:LCSGColorFromHex(app.tintColorHex)];
+
     if (app.iconURL.length > 0) {
         NSString *targetURL = app.iconURL;
         __weak typeof(self) weakSelf = self;
         [[LCSGImageLoader shared] loadImageURL:targetURL completion:^(UIImage *image, NSString *u) {
             if (image && [weakSelf.currentIconURL isEqualToString:u]) {
                 weakSelf.iconView.image = image;
+                // [PATCH] 图标主色染色（有 tintColor 时以 tint 为准；取色后台+缓存）
+                if (!LCSGColorFromHex(app.tintColorHex)) {
+                    LCSGDominantColorForImage(image, u, ^(UIColor *color) {
+                        if ([weakSelf.currentIconURL isEqualToString:u]) {
+                            [weakSelf applyGlassStyleWithBaseColor:color];
+                        }
+                    });
+                }
             }
         }];
+    }
+}
+
+// [PATCH] 玻璃卡片风格（App 网格）：圆角卡片 + 主色低透明染色 + 细描边，图标居中偏上、名字在卡内下方；
+// 关掉时恢复无卡片原样（图标放大、底色透明、无描边）
+- (void)applyGlassStyleWithBaseColor:(UIColor *)base {
+    if (LCSGGlassStyleEnabled()) {
+        self.contentView.backgroundColor = LCSGGlassBackgroundColor(base, self.traitCollection);
+        self.contentView.layer.cornerRadius = 22;
+        self.contentView.layer.masksToBounds = YES;
+        self.contentView.layer.borderWidth = 0.5;
+        self.contentView.layer.borderColor = LCSGGlassBorderColor(self.traitCollection);
+        _iconTopConstraint.constant = 14;
+        _iconWidthNormal.active = NO;
+        _iconWidthGlass.active = YES;
+        _nameLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+    } else {
+        self.contentView.backgroundColor = [UIColor clearColor];
+        self.contentView.layer.cornerRadius = 0;
+        self.contentView.layer.borderWidth = 0;
+        self.contentView.layer.borderColor = nil;
+        _iconTopConstraint.constant = 4;
+        _iconWidthGlass.active = NO;
+        _iconWidthNormal.active = YES;
+        _nameLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
     }
 }
 @end
@@ -1107,7 +1287,18 @@ static void LCSGLog(NSString *fmt, ...) {
 
     UIColor *accent = LCSGColorFromHex(app.tintColorHex);
     _installButton.backgroundColor = accent ?: [UIColor systemBlueColor];
-    self.contentView.backgroundColor = accent ? [accent colorWithAlphaComponent:0.12] : [UIColor secondarySystemBackgroundColor];
+    // [PATCH] 玻璃卡片风格：横排卡片同步染色 + 细描边；关掉恢复原样
+    if (LCSGGlassStyleEnabled()) {
+        self.contentView.backgroundColor = LCSGGlassBackgroundColor(accent, self.traitCollection);
+        self.contentView.layer.cornerRadius = 20;
+        self.contentView.layer.borderWidth = 0.5;
+        self.contentView.layer.borderColor = LCSGGlassBorderColor(self.traitCollection);
+    } else {
+        self.contentView.backgroundColor = accent ? [accent colorWithAlphaComponent:0.12] : [UIColor secondarySystemBackgroundColor];
+        self.contentView.layer.cornerRadius = 18;
+        self.contentView.layer.borderWidth = 0;
+        self.contentView.layer.borderColor = nil;
+    }
 
     self.currentIconURL = app.iconURL;
     _iconView.image = [UIImage systemImageNamed:@"app.fill"];
@@ -1119,6 +1310,14 @@ static void LCSGLog(NSString *fmt, ...) {
         [[LCSGImageLoader shared] loadImageURL:targetURL completion:^(UIImage *image, NSString *u) {
             if (image && [weakSelf.currentIconURL isEqualToString:u]) {
                 weakSelf.iconView.image = image;
+                // [PATCH] 玻璃卡片风格：无 tintColor 时按图标主色染色
+                if (!accent && LCSGGlassStyleEnabled()) {
+                    LCSGDominantColorForImage(image, u, ^(UIColor *color) {
+                        if ([weakSelf.currentIconURL isEqualToString:u] && color) {
+                            weakSelf.contentView.backgroundColor = LCSGGlassBackgroundColor(color, weakSelf.traitCollection);
+                        }
+                    });
+                }
             }
         }];
     }
@@ -1317,7 +1516,7 @@ static void LCSGLog(NSString *fmt, ...) {
 
 #pragma mark - Main Overlay Controller
 
-@interface LCSGOverlayViewController : UIViewController <UICollectionViewDataSource, UICollectionViewDelegateFlowLayout, UISearchBarDelegate>
+@interface LCSGOverlayViewController : UIViewController <UICollectionViewDataSource, UICollectionViewDelegateFlowLayout, UISearchBarDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate, UIDocumentPickerDelegate> // [PATCH] 改背景选图/导入
 @property (nonatomic, assign) LCSGNavMode navMode;
 @property (nonatomic, assign) LCSGLayoutMode layoutMode;
 @property (nonatomic, assign) LCSGSortMode sortMode;
@@ -1325,6 +1524,9 @@ static void LCSGLog(NSString *fmt, ...) {
 @property (nonatomic, strong, nullable) LCSGSourceRepo *activeRepo; // Mode B Level 2
 @property (nonatomic, copy) NSString *searchQuery;
 
+@property (nonatomic, strong) UIImageView *backgroundImageView; // [PATCH] 改背景：背景图
+@property (nonatomic, strong) UIView *backgroundDimView;        // [PATCH] 改背景：压暗层，保证玻璃卡片/文字可读
+@property (nonatomic, strong) CAGradientLayer *backgroundGradientLayer; // [PATCH] 改背景：预置渐变
 @property (nonatomic, strong) UIView *topBar;
 @property (nonatomic, strong) UIButton *backButton;
 @property (nonatomic, strong) UILabel *titleLabel;
@@ -1376,10 +1578,182 @@ static void LCSGLog(NSString *fmt, ...) {
     self.view.backgroundColor = [UIColor systemBackgroundColor];
 
     [self setupUI];
+    [self applyCustomBackground]; // [PATCH] 改背景：启动时恢复上次背景
     [self reloadSourcesForce:NO];
 }
 
+// [PATCH] 改背景：渐变层跟随尺寸
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    _backgroundGradientLayer.frame = self.view.bounds;
+}
+
+// [PATCH] 改背景：按保存的模式应用背景（默认/图片/预置渐变）
+- (void)applyCustomBackground {
+    NSInteger mode = [[NSUserDefaults standardUserDefaults] integerForKey:kLCSGBackgroundModeKey];
+    if (mode == 1) {
+        UIImage *img = [UIImage imageWithContentsOfFile:LCSGBackgroundImagePath()];
+        if (img) {
+            _backgroundImageView.image = img;
+            _backgroundImageView.hidden = NO;
+            _backgroundGradientLayer.hidden = YES;
+            _backgroundDimView.hidden = NO;
+            _backgroundDimView.backgroundColor = [UIColor colorWithWhite:0 alpha:0.35];
+            return;
+        }
+        mode = 0; // 图片文件丢了就回默认
+    }
+    if (mode == 2) {
+        NSArray *presets = LCSGBackgroundPresets();
+        NSInteger idx = [[NSUserDefaults standardUserDefaults] integerForKey:kLCSGBackgroundPresetKey];
+        if (idx < 0 || idx >= (NSInteger)presets.count) idx = 0;
+        NSDictionary *preset = presets[(NSUInteger)idx];
+        _backgroundGradientLayer.colors = @[(id)LCSGColorFromRGBNumber(preset[@"top"]).CGColor,
+                                            (id)LCSGColorFromRGBNumber(preset[@"bottom"]).CGColor];
+        _backgroundGradientLayer.hidden = NO;
+        _backgroundImageView.hidden = YES;
+        _backgroundDimView.hidden = YES;
+        return;
+    }
+    _backgroundImageView.hidden = YES;
+    _backgroundGradientLayer.hidden = YES;
+    _backgroundDimView.hidden = YES;
+    self.view.backgroundColor = [UIColor systemBackgroundColor];
+}
+
+// [PATCH] 改背景：保存选中的图片（缩放后存 JPEG）并应用
+- (void)saveBackgroundImage:(UIImage *)image {
+    if (!image) return;
+    CGFloat maxDim = 1600.0;
+    CGFloat scale = MIN(1.0, maxDim / MAX(image.size.width, image.size.height));
+    UIImage *toSave = image;
+    if (scale < 1.0) {
+        CGSize newSize = CGSizeMake(image.size.width * scale, image.size.height * scale);
+        UIGraphicsBeginImageContextWithOptions(newSize, YES, 1.0);
+        [image drawInRect:CGRectMake(0, 0, newSize.width, newSize.height)];
+        toSave = UIGraphicsGetImageFromCurrentImageContext();
+        UIGraphicsEndImageContext();
+    }
+    NSData *data = UIImageJPEGRepresentation(toSave, 0.85);
+    if ([data writeToFile:LCSGBackgroundImagePath() atomically:YES]) {
+        [[NSUserDefaults standardUserDefaults] setInteger:1 forKey:kLCSGBackgroundModeKey];
+        [self applyCustomBackground];
+        LCSGLog(@"[PATCH] Background image saved (%lu bytes)", (unsigned long)data.length);
+    }
+}
+
+// [PATCH] 改背景：相册选图（UIImagePickerController，UIKit 自带，无需额外 framework）
+- (void)presentBackgroundPhotoPicker {
+    if (![UIImagePickerController isSourceTypeAvailable:UIImagePickerControllerSourceTypePhotoLibrary]) {
+        [self presentBackgroundFilePicker];
+        return;
+    }
+    UIImagePickerController *picker = [[UIImagePickerController alloc] init];
+    picker.sourceType = UIImagePickerControllerSourceTypePhotoLibrary;
+    picker.delegate = self;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)imagePickerController:(UIImagePickerController *)picker didFinishPickingMediaWithInfo:(NSDictionary<UIImagePickerControllerInfoKey, id> *)info {
+    UIImage *img = info[UIImagePickerControllerOriginalImage];
+    [picker dismissViewControllerAnimated:YES completion:^{
+        [self saveBackgroundImage:img];
+    }];
+}
+
+- (void)imagePickerControllerDidCancel:(UIImagePickerController *)picker {
+    [picker dismissViewControllerAnimated:YES completion:nil];
+}
+
+// [PATCH] 改背景：从文件导入图片（相册不可用时的退路）
+- (void)presentBackgroundFilePicker {
+    UIDocumentPickerViewController *picker =
+        [[UIDocumentPickerViewController alloc] initWithDocumentTypes:@[@"public.image"]
+                                                               inMode:UIDocumentPickerModeImport];
+    picker.delegate = self;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    NSURL *url = urls.firstObject;
+    if (!url) return;
+    BOOL scoped = [url startAccessingSecurityScopedResource];
+    NSData *data = [NSData dataWithContentsOfURL:url];
+    if (scoped) [url stopAccessingSecurityScopedResource];
+    UIImage *img = data ? [UIImage imageWithData:data] : nil;
+    [self saveBackgroundImage:img];
+}
+
+// [PATCH] 改背景：设置子菜单（相册/文件/预置渐变/恢复默认）
+- (void)presentBackgroundSettings {
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"改背景"
+                                                                   message:@"图片背景下玻璃卡片半透明效果最佳"
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    [sheet addAction:[UIAlertAction actionWithTitle:@"从相册选图" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [weakSelf presentBackgroundPhotoPicker];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"从文件导入图片" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [weakSelf presentBackgroundFilePicker];
+    }]];
+    NSArray *presets = LCSGBackgroundPresets();
+    NSInteger curMode = [[NSUserDefaults standardUserDefaults] integerForKey:kLCSGBackgroundModeKey];
+    NSInteger curPreset = [[NSUserDefaults standardUserDefaults] integerForKey:kLCSGBackgroundPresetKey];
+    for (NSUInteger i = 0; i < presets.count; i++) {
+        NSString *name = presets[i][@"name"];
+        NSString *title = (curMode == 2 && curPreset == (NSInteger)i)
+            ? [NSString stringWithFormat:@"✓ 预置渐变：%@", name]
+            : [NSString stringWithFormat:@"预置渐变：%@", name];
+        [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+            [ud setInteger:2 forKey:kLCSGBackgroundModeKey];
+            [ud setInteger:(NSInteger)i forKey:kLCSGBackgroundPresetKey];
+            [weakSelf applyCustomBackground];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"恢复默认背景" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+        [[NSUserDefaults standardUserDefaults] setInteger:0 forKey:kLCSGBackgroundModeKey];
+        [[NSFileManager defaultManager] removeItemAtPath:LCSGBackgroundImagePath() error:nil];
+        [weakSelf applyCustomBackground];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = _settingsButton;
+    sheet.popoverPresentationController.sourceRect = _settingsButton.bounds;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
 - (void)setupUI {
+    // [PATCH] 改背景：背景图/渐变/压暗层垫在最底下，玻璃卡片半透明透出背景
+    _backgroundImageView = [[UIImageView alloc] init];
+    _backgroundImageView.contentMode = UIViewContentModeScaleAspectFill;
+    _backgroundImageView.clipsToBounds = YES;
+    _backgroundImageView.hidden = YES;
+    _backgroundImageView.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:_backgroundImageView];
+
+    _backgroundGradientLayer = [CAGradientLayer layer];
+    _backgroundGradientLayer.startPoint = CGPointMake(0, 0);
+    _backgroundGradientLayer.endPoint = CGPointMake(0, 1);
+    _backgroundGradientLayer.hidden = YES;
+    [self.view.layer insertSublayer:_backgroundGradientLayer atIndex:0];
+
+    _backgroundDimView = [[UIView alloc] init];
+    _backgroundDimView.hidden = YES;
+    _backgroundDimView.userInteractionEnabled = NO;
+    _backgroundDimView.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:_backgroundDimView];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [_backgroundImageView.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [_backgroundImageView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [_backgroundImageView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [_backgroundImageView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [_backgroundDimView.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [_backgroundDimView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [_backgroundDimView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [_backgroundDimView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor]
+    ]];
+
     // Top Header Bar
     _topBar = [[UIView alloc] init];
     _topBar.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1692,6 +2066,20 @@ static void LCSGLog(NSString *fmt, ...) {
         [self presentAddSourceAlert];
     }]];
 
+    // [PATCH] 玻璃卡片风格开关（默认开）
+    BOOL glassOn = LCSGGlassStyleEnabled();
+    [sheet addAction:[UIAlertAction actionWithTitle:(glassOn ? @"✓ 玻璃卡片风格（点按关闭）" : @"玻璃卡片风格（点按开启）")
+                                              style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [[NSUserDefaults standardUserDefaults] setBool:!glassOn forKey:kLCSGGlassStyleKey];
+        [self.mainCollectionView.collectionViewLayout invalidateLayout];
+        [self.mainCollectionView reloadData];
+    }]];
+
+    // [PATCH] 改背景入口
+    [sheet addAction:[UIAlertAction actionWithTitle:@"改背景…" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [self presentBackgroundSettings];
+    }]];
+
     // [PATCH] 源自由排序说明入口
     [sheet addAction:[UIAlertAction actionWithTitle:@"自由排序源（长按拖动）" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         UIAlertController *tip = [UIAlertController alertControllerWithTitle:@"自由排序源"
@@ -1922,7 +2310,8 @@ static void LCSGLog(NSString *fmt, ...) {
     NSInteger cols = (self.layoutMode == LCSGLayoutModeGrid4) ? 4 : 3;
     CGFloat spacing = 10.0 * (cols - 1);
     CGFloat itemW = floor((width - spacing) / cols);
-    CGFloat itemH = itemW * 0.78 + 42.0;
+    // [PATCH] 玻璃卡片风格：卡片略高（图标居中偏上 + 名字/版本在卡内下方留白）
+    CGFloat itemH = LCSGGlassStyleEnabled() ? (itemW * 0.60 + 74.0) : (itemW * 0.78 + 42.0);
     return CGSizeMake(itemW, itemH);
 }
 
