@@ -11,6 +11,7 @@
 //  - Native LiveContainer installation via livecontainer://install?url=...
 //  - Floating toggle button on Sources tab (coexists cleanly with LCGridLayout on Apps tab)
 //  - [PATCH] Free source reordering: long-press drag source cards/pills, order persisted in NSUserDefaults
+//  - [PATCH] No native-UI flash on tab switch: overlay pre-mounted on Sources VC + synchronous tab-selection hook
 //
 
 #import <Foundation/Foundation.h>
@@ -2058,6 +2059,9 @@ static void LCSGLog(NSString *fmt, ...) {
 
 #pragma mark - Host Tab Observer & Floating Switcher
 
+// [PATCH] 防闪旧界面：tab 切换 hook 安装函数（实现见文件末尾）
+static void LCSGInstallTabSelectionHooks(void);
+
 @interface LCSGHostCoordinator : NSObject
 @property (nonatomic, weak) UITabBarController *tabBarController;
 @property (nonatomic, strong) LCSGOverlayViewController *overlayVC;
@@ -2065,6 +2069,10 @@ static void LCSGLog(NSString *fmt, ...) {
 @property (nonatomic, assign) BOOL overlayActive;
 + (instancetype)shared;
 - (void)start;
+// [PATCH] 防闪旧界面：tab 选中变化时同步调用（在同一 runloop 内挂好 overlay，原生界面来不及渲染）
+- (void)handleTabSelectionChanged:(UITabBarController *)tbc;
+- (void)tickSoon;
+- (void)mountOverlayOnViewController:(UIViewController *)targetVC;
 @end
 
 @implementation LCSGHostCoordinator {
@@ -2084,12 +2092,24 @@ static void LCSGLog(NSString *fmt, ...) {
     self.overlayActive = [[NSUserDefaults standardUserDefaults] boolForKey:kLCSGEnabledKey];
     LCSGLog(@"Coordinator starting (initial overlayActive=%d)", self.overlayActive);
 
+    // [PATCH] 防闪旧界面：hook tab 切换做同步接管；轮询只作兜底（找 tbc / 悬浮按钮 / 模态状态）
+    LCSGInstallTabSelectionHooks();
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(tickSoon)
+                                                 name:UIWindowDidBecomeKeyNotification
+                                               object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(tickSoon)
+                                                 name:UIApplicationDidBecomeActiveNotification
+                                               object:nil];
+
     dispatch_async(dispatch_get_main_queue(), ^{
         self->_pollTimer = [NSTimer scheduledTimerWithTimeInterval:0.25
                                                             target:self
                                                           selector:@selector(tick)
                                                           userInfo:nil
                                                            repeats:YES];
+        [self tick];
     });
 }
 
@@ -2163,8 +2183,29 @@ static void LCSGLog(NSString *fmt, ...) {
     [window bringSubviewToFront:self.floatingToggleButton];
 }
 
+// [PATCH] 防闪旧界面：定位「源」页 VC 本身（不管当前选中哪个 tab），overlay 预挂在它身上，
+// 切过来时新界面已经盖好，原生界面没有机会先渲染一帧。
+- (UIViewController *)sourcesViewControllerForTabBarController:(UITabBarController *)tbc {
+    for (UIViewController *vc in tbc.viewControllers) {
+        NSString *title = (vc.tabBarItem.title ?: @"").lowercaseString;
+        if ([title isEqualToString:@"源"] || [title isEqualToString:@"sources"] || [title isEqualToString:@"repos"]) {
+            return vc;
+        }
+    }
+    // LiveContainer 3.8.x has 4 tabs: 0=源, 1=App, 2=模块, 3=设置
+    if (tbc.viewControllers.count >= 4) {
+        return tbc.viewControllers.firstObject;
+    }
+    return nil;
+}
+
 - (void)mountOverlayOnTabBarController:(UITabBarController *)tbc {
     UIViewController *targetVC = tbc.selectedViewController;
+    if (!targetVC) return;
+    [self mountOverlayOnViewController:targetVC];
+}
+
+- (void)mountOverlayOnViewController:(UIViewController *)targetVC {
     if (!targetVC) return;
 
     if (!self.overlayVC) {
@@ -2181,6 +2222,11 @@ static void LCSGLog(NSString *fmt, ...) {
         self.overlayVC.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         [targetVC.view addSubview:self.overlayVC.view];
         [self.overlayVC didMoveToParentViewController:targetVC];
+    }
+    if (self.overlayVC.view.superview != targetVC.view) {
+        self.overlayVC.view.frame = targetVC.view.bounds;
+        self.overlayVC.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [targetVC.view addSubview:self.overlayVC.view];
     }
     self.overlayVC.view.hidden = NO;
     [targetVC.view bringSubviewToFront:self.overlayVC.view];
@@ -2203,6 +2249,43 @@ static void LCSGLog(NSString *fmt, ...) {
     [self tick];
 }
 
+// [PATCH] 防闪旧界面：窗口成为 key / App 回到前台时尽快 tick 一次，尽早预挂 overlay
+- (void)tickSoon {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self tick];
+    });
+}
+
+// [PATCH] 防闪旧界面：setSelectedIndex:/setSelectedViewController: 的 swizzle 回调。
+// 原方法执行完后在同一调用栈内同步挂好/藏好 overlay，下一帧渲染前就已就位。
+- (void)handleTabSelectionChanged:(UITabBarController *)tbc {
+    if (!tbc) return;
+    // 只认宿主的 tabBarController，避免误伤 guest app 里的 UITabBarController
+    if (self.tabBarController && self.tabBarController != tbc) return;
+    if (!self.tabBarController) {
+        if (!tbc.view.window.isKeyWindow) return;
+        if (![self sourcesViewControllerForTabBarController:tbc]) return;
+        self.tabBarController = tbc;
+    }
+    if (self.overlayActive) {
+        UIViewController *sourcesVC = [self sourcesViewControllerForTabBarController:tbc];
+        if (sourcesVC) {
+            [self mountOverlayOnViewController:sourcesVC];
+        } else if ([self isOnSourcesTab:tbc]) {
+            [self mountOverlayOnTabBarController:tbc];
+        }
+    } else {
+        [self hideOverlay];
+    }
+    UIWindow *window = tbc.view.window;
+    if (window) {
+        BOOL onSources = [self isOnSourcesTab:tbc];
+        BOOL hasModal = (tbc.presentedViewController != nil || self.overlayVC.presentedViewController != nil);
+        [self ensureFloatingButtonInWindow:window];
+        self.floatingToggleButton.hidden = (!onSources || hasModal);
+    }
+}
+
 - (void)tick {
     UIWindow *window = [self activeKeyWindow];
     if (!window) return;
@@ -2220,14 +2303,66 @@ static void LCSGLog(NSString *fmt, ...) {
     [self ensureFloatingButtonInWindow:window];
     self.floatingToggleButton.hidden = (!onSources || hasModal);
 
-    if (onSources && self.overlayActive) {
-        [self mountOverlayOnTabBarController:tbc];
+    // [PATCH] 防闪旧界面：overlay 常驻预挂在「源」页 VC 上（切到别的 tab 时该 VC 的 view
+    // 不在窗口层级里，天然不可见），不再切走就 hide、切回等轮询才 unhide——那正是闪旧界面的原因。
+    // 只有用户关掉插件（overlayActive=NO）时才藏起来露出原生界面。
+    if (self.overlayActive) {
+        UIViewController *sourcesVC = [self sourcesViewControllerForTabBarController:tbc];
+        if (sourcesVC) {
+            [self mountOverlayOnViewController:sourcesVC];
+        } else if (onSources) {
+            [self mountOverlayOnTabBarController:tbc];
+        }
     } else {
         [self hideOverlay];
     }
 }
 
 @end
+
+#pragma mark - Tab Selection Hook
+
+// [PATCH] 防闪旧界面：swizzle UITabBarController 的选中切换方法。
+// 旧版只靠 0.25s 定时器轮询发现切页，切到「源」页后原生界面先渲染、
+// 最多 250ms 后 overlay 才挂上，用户看到先闪旧界面再变新界面。
+// 现在原方法返回前（同一 runloop）就同步接管，配合 overlay 预挂，双保险。
+@interface UITabBarController (LCSGTabSelectionHook)
+- (void)lcsg_setSelectedIndex:(NSUInteger)selectedIndex;
+- (void)lcsg_setSelectedViewController:(UIViewController *)selectedViewController;
+@end
+
+@implementation UITabBarController (LCSGTabSelectionHook)
+
+- (void)lcsg_setSelectedIndex:(NSUInteger)selectedIndex {
+    [self lcsg_setSelectedIndex:selectedIndex]; // swizzle 后此处调用原实现
+    [[LCSGHostCoordinator shared] handleTabSelectionChanged:self];
+}
+
+- (void)lcsg_setSelectedViewController:(UIViewController *)selectedViewController {
+    [self lcsg_setSelectedViewController:selectedViewController]; // swizzle 后此处调用原实现
+    [[LCSGHostCoordinator shared] handleTabSelectionChanged:self];
+}
+
+@end
+
+static void LCSGInstallTabSelectionHooks(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class cls = [UITabBarController class];
+        struct { SEL original; SEL swizzled; } hooks[] = {
+            { @selector(setSelectedIndex:), @selector(lcsg_setSelectedIndex:) },
+            { @selector(setSelectedViewController:), @selector(lcsg_setSelectedViewController:) },
+        };
+        for (NSUInteger i = 0; i < sizeof(hooks) / sizeof(hooks[0]); i++) {
+            Method originalMethod = class_getInstanceMethod(cls, hooks[i].original);
+            Method swizzledMethod = class_getInstanceMethod(cls, hooks[i].swizzled);
+            if (originalMethod && swizzledMethod) {
+                method_exchangeImplementations(originalMethod, swizzledMethod);
+            }
+        }
+        LCSGLog(@"Tab selection hooks installed");
+    });
+}
 
 #pragma mark - Entry Point
 
