@@ -13,6 +13,8 @@
 //  - [PATCH] Free source reordering: long-press drag source cards/pills, order persisted in NSUserDefaults
 //  - [PATCH] No native-UI flash on tab switch: overlay pre-mounted on Sources VC + synchronous tab-selection hook
 //  - [PATCH] Custom background on Sources page: photo library / file import image or preset gradients, persisted, with restore-default (no glass cards)
+//  - [PATCH v6] No icon dim/flash on entry: overlay mounts lazily on first Sources selection (sync tab hook still pre-empts native UI),
+//    background applied inside disabled-animation transaction + layout before first frame, icons served synchronously from cache (no placeholder flash)
 //
 
 #import <Foundation/Foundation.h>
@@ -227,6 +229,7 @@ static void LCSGLog(NSString *fmt, ...) {
 @interface LCSGImageLoader : NSObject
 + (instancetype)shared;
 - (void)loadImageURL:(NSString *)urlString completion:(void (^)(UIImage * _Nullable image, NSString *urlString))completion;
+- (UIImage * _Nullable)cachedImageForURL:(NSString *)urlString; // [PATCH v6] 同步查内存/磁盘缓存，命中直接上图不闪占位
 @end
 
 @implementation LCSGImageLoader {
@@ -264,6 +267,17 @@ static void LCSGLog(NSString *fmt, ...) {
         _session = [NSURLSession sessionWithConfiguration:cfg];
     }
     return self;
+}
+
+- (UIImage *)cachedImageForURL:(NSString *)urlString {
+    if (!urlString || urlString.length == 0) return nil;
+    UIImage *cached = [_memCache objectForKey:urlString];
+    if (cached) return cached;
+    NSString *diskPath = [_diskDir stringByAppendingPathComponent:[LCSGHashString(urlString) stringByAppendingPathExtension:@"img"]];
+    NSData *data = [NSData dataWithContentsOfFile:diskPath];
+    UIImage *img = data ? [UIImage imageWithData:data] : nil;
+    if (img) [_memCache setObject:img forKey:urlString];
+    return img;
 }
 
 - (void)loadImageURL:(NSString *)urlString completion:(void (^)(UIImage *, NSString *))completion {
@@ -934,10 +948,11 @@ static void LCSGLog(NSString *fmt, ...) {
     }
 
     self.currentIconURL = repo.iconURL;
-    _iconView.image = [UIImage systemImageNamed:@"books.vertical.fill"];
+    UIImage *cachedIcon = [[LCSGImageLoader shared] cachedImageForURL:repo.iconURL]; // [PATCH v6] 缓存命中同步上图
+    _iconView.image = cachedIcon ?: [UIImage systemImageNamed:@"books.vertical.fill"];
     _iconView.tintColor = [UIColor systemBlueColor];
 
-    if (repo.iconURL.length > 0) {
+    if (!cachedIcon && repo.iconURL.length > 0) {
         NSString *targetURL = repo.iconURL;
         __weak typeof(self) weakSelf = self;
         [[LCSGImageLoader shared] loadImageURL:targetURL completion:^(UIImage *image, NSString *u) {
@@ -1019,10 +1034,11 @@ static void LCSGLog(NSString *fmt, ...) {
     _versionLabel.text = app.version.length > 0 ? [NSString stringWithFormat:@"v%@", app.version] : app.sourceName;
 
     self.currentIconURL = app.iconURL;
-    _iconView.image = [UIImage systemImageNamed:@"app.fill"];
+    UIImage *cachedIcon = [[LCSGImageLoader shared] cachedImageForURL:app.iconURL]; // [PATCH v6]
+    _iconView.image = cachedIcon ?: [UIImage systemImageNamed:@"app.fill"];
     _iconView.tintColor = LCSGColorFromHex(app.tintColorHex) ?: [UIColor systemGray3Color];
 
-    if (app.iconURL.length > 0) {
+    if (!cachedIcon && app.iconURL.length > 0) {
         NSString *targetURL = app.iconURL;
         __weak typeof(self) weakSelf = self;
         [[LCSGImageLoader shared] loadImageURL:targetURL completion:^(UIImage *image, NSString *u) {
@@ -1137,10 +1153,11 @@ static void LCSGLog(NSString *fmt, ...) {
     self.contentView.backgroundColor = accent ? [accent colorWithAlphaComponent:0.12] : [UIColor secondarySystemBackgroundColor];
 
     self.currentIconURL = app.iconURL;
-    _iconView.image = [UIImage systemImageNamed:@"app.fill"];
+    UIImage *cachedIcon = [[LCSGImageLoader shared] cachedImageForURL:app.iconURL]; // [PATCH v6]
+    _iconView.image = cachedIcon ?: [UIImage systemImageNamed:@"app.fill"];
     _iconView.tintColor = accent ?: [UIColor systemGray3Color];
 
-    if (app.iconURL.length > 0) {
+    if (!cachedIcon && app.iconURL.length > 0) {
         NSString *targetURL = app.iconURL;
         __weak typeof(self) weakSelf = self;
         [[LCSGImageLoader shared] loadImageURL:targetURL completion:^(UIImage *image, NSString *u) {
@@ -1405,8 +1422,14 @@ static void LCSGLog(NSString *fmt, ...) {
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor systemBackgroundColor];
 
+    // [PATCH v6] 首帧完整呈现：关动画事务内建 UI+应用背景并强制布局，
+    // 避免先出一帧系统底色/无背景、下一帧背景+压暗层盖上造成图标先暗后亮
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
     [self setupUI];
     [self applyCustomBackground]; // [PATCH] 改背景：启动时恢复上次背景
+    [self.view layoutIfNeeded];
+    [CATransaction commit];
     [self reloadSourcesForce:NO];
 }
 
@@ -1421,7 +1444,9 @@ static void LCSGLog(NSString *fmt, ...) {
     NSInteger mode = [[NSUserDefaults standardUserDefaults] integerForKey:kLCSGBackgroundModeKey];
     if (mode == 1) {
         UIImage *img = [UIImage imageWithContentsOfFile:LCSGBackgroundImagePath()];
+        if (@available(iOS 15.0, *)) img = [img imageByPreparingForDisplay] ?: img; // [PATCH v6] 提前解码，首帧不卡
         if (img) {
+            self.view.backgroundColor = [UIColor clearColor]; // [PATCH v6] 不露系统底色
             _backgroundImageView.image = img;
             _backgroundImageView.hidden = NO;
             _backgroundGradientLayer.hidden = YES;
@@ -1438,6 +1463,7 @@ static void LCSGLog(NSString *fmt, ...) {
         NSDictionary *preset = presets[(NSUInteger)idx];
         _backgroundGradientLayer.colors = @[(id)LCSGColorFromRGBNumber(preset[@"top"]).CGColor,
                                             (id)LCSGColorFromRGBNumber(preset[@"bottom"]).CGColor];
+        self.view.backgroundColor = [UIColor clearColor]; // [PATCH v6]
         _backgroundGradientLayer.hidden = NO;
         _backgroundImageView.hidden = YES;
         _backgroundDimView.hidden = YES;
@@ -2474,14 +2500,17 @@ static void LCSGInstallTabSelectionHooks(void);
         if (![self sourcesViewControllerForTabBarController:tbc]) return;
         self.tabBarController = tbc;
     }
-    if (self.overlayActive) {
+    // [PATCH v6] 懒挂载：没切到「源」页前不预挂。预挂会强制源页 viewDidLoad
+    // （同步解码背景图+建列表+刷源），与 App 页首帧抢主线程，图标先暗一下再亮。
+    // 切页时本回调在同一调用栈同步挂载，仍赶在原生界面渲染前，v3 防闪不受影响。
+    if (self.overlayActive && [self isOnSourcesTab:tbc]) {
         UIViewController *sourcesVC = [self sourcesViewControllerForTabBarController:tbc];
         if (sourcesVC) {
             [self mountOverlayOnViewController:sourcesVC];
-        } else if ([self isOnSourcesTab:tbc]) {
+        } else {
             [self mountOverlayOnTabBarController:tbc];
         }
-    } else {
+    } else if (!self.overlayActive) {
         [self hideOverlay];
     }
     UIWindow *window = tbc.view.window;
@@ -2513,14 +2542,15 @@ static void LCSGInstallTabSelectionHooks(void);
     // [PATCH] 防闪旧界面：overlay 常驻预挂在「源」页 VC 上（切到别的 tab 时该 VC 的 view
     // 不在窗口层级里，天然不可见），不再切走就 hide、切回等轮询才 unhide——那正是闪旧界面的原因。
     // 只有用户关掉插件（overlayActive=NO）时才藏起来露出原生界面。
-    if (self.overlayActive) {
+    // [PATCH v6] 同上：轮询也不预挂，只在已位于「源」页时挂载/保活
+    if (self.overlayActive && onSources) {
         UIViewController *sourcesVC = [self sourcesViewControllerForTabBarController:tbc];
         if (sourcesVC) {
             [self mountOverlayOnViewController:sourcesVC];
-        } else if (onSources) {
+        } else {
             [self mountOverlayOnTabBarController:tbc];
         }
-    } else {
+    } else if (!self.overlayActive) {
         [self hideOverlay];
     }
 }
